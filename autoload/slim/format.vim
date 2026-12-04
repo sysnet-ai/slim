@@ -25,6 +25,24 @@ function! slim#format#text(text) abort
     return l:t
 endfunction
 
+" Ids of the users a message mentions (<@U123>), including in attachments
+function! slim#format#mentionedUsers(message) abort
+    let l:ids = []
+    let l:texts = [get(a:message, 'text', '')]
+    for l:attachment in get(a:message, 'attachments', [])
+        call extend(l:texts, [get(l:attachment, 'pretext', ''), get(l:attachment, 'text', '')])
+    endfor
+    for l:text in l:texts
+        call substitute(l:text, '<@\([UW][A-Z0-9]\+\)', '\=s:collect(l:ids, submatch(1))', 'g')
+    endfor
+    return l:ids
+endfunction
+
+function! s:collect(list, item) abort
+    call add(a:list, a:item)
+    return ''
+endfunction
+
 function! s:userMention(id, label) abort
     let l:name = get(g:id_map.slack_member, a:id, '')
     return '@' . (!empty(l:name) ? l:name : !empty(a:label) ? a:label : a:id)
@@ -59,7 +77,10 @@ function! slim#format#message(message, author, state) abort
     endif
 
     let l:author_id = get(a:message, 'user', get(a:message, 'bot_id', ''))
-    call add(l:lines, a:author . ' ' . strftime('%I:%M %p', l:ts) . ' [=' . l:author_id . '=]')
+    " The concealed [=author thread=] lets the message's thread be found from
+    " the cursor; a reply also sent to the channel points at its parent
+    let l:thread = get(a:message, 'thread_ts', a:message.ts)
+    call add(l:lines, a:author . ' ' . strftime('%I:%M %p', l:ts) . ' [=' . l:author_id . ' ' . l:thread . '=]')
     call add(l:lines, '-------')
 
     let l:body = split(slim#format#text(get(a:message, 'text', '')), '\n')

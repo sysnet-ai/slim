@@ -31,6 +31,8 @@ mpim:history
 mpim:read
 ```
 
+Optionally also add `channels:write groups:write im:write mpim:write` so slim can mark channels as read on Slack while you read them (clearing them on your other devices). Note these also allow creating and managing channels.
+
 Then `Install to Workspace` (on Enterprise Grid an admin may need to approve it) and copy the `User OAuth Token` (`xoxp-...`).
 
 ## Vim Requirements
@@ -90,6 +92,8 @@ Mapping | Function
 `<leader>b` | change to write buffer and insert at the end
 `<leader>w` | send entire write buffer to slack as a message (the text stays if sending fails)
 `<CR>` | in the channel list, open the channel under the cursor
+`<CR>` | on a message, open its thread; the write buffer then replies in the thread
+`<BS>` | in a thread, go back to the channel
 `<leader>q` | close slack
 
 ### Demo

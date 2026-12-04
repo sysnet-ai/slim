@@ -7,6 +7,9 @@ function! slim#configure#attemptLogin()
     let l:data = s:parseLoginFile()
     for [l:key, l:token] in items(l:data)
         let l:response = s:loadWorkspaceConfigs('test', l:token, l:key)
+        if l:response !=# 'Success'
+            echohl ErrorMsg | echom 'slim: workspace ' . l:key . ' failed: ' . l:response | echohl None
+        endif
         exe '/'. l:token
         exe 'normal! 0dtWI        '.(l:response ==# 'Success' ? '✓ ' : 'x ')
     endfor
@@ -28,6 +31,9 @@ function! slim#configure#saveConfigAndLoad()
     call writefile([''], g:data_path.'/workspaces/workspace.slimc')
     for [l:key, l:token] in items(l:data)
         let l:response = s:loadWorkspaceConfigs('', l:token, l:key)
+        if l:response !=# 'Success'
+            echohl ErrorMsg | echom 'slim: workspace ' . l:key . ' failed: ' . l:response | echohl None
+        endif
         if !filereadable(g:data_path.'/app_state.vim')
             call writefile([':let g:current_workspace=""',':let g:current_workspace_channel=""'], g:data_path.'/app_state.vim')
         endif
@@ -58,178 +64,125 @@ function! s:parseLoginFile()
     return l:data
 endfunction
 
-" Request the workspaces members and parse them to local file
-" params:
-"    'env': string ['test' returns true or errors, '' writes to config files]
-"    'token': string [required when env = 'test']
-function! s:requestWorkspaceInfo(env, workspace_token, mapping)
-    let l:uri = "https://slack.com/api/team.info"
+" Each request below takes:
+"    'env': string ['test' only checks the token works, '' writes to config files]
+"    'workspace_token': string
+" and returns {'ok': 1, ...} or {'ok': 0, 'error': '...'}
 
-    let l:request = {
-        \ 'method': 'GET',
-        \ 'uri': l:uri,
-        \ 'params': {
-        \   "token": a:workspace_token
-        \   }
-        \ }
-    let l:curl = slim#util#getCurlCommand(l:request)
-    let l:response = system(l:curl)
-    let l:decoded = json_decode(l:response)
-    let l:lines = ['Workspaces', '']
-    if empty(l:decoded)
-        return 0
-    endif
-    if has_key(l:decoded, 'needed')
-        return l:decoded.needed
-    endif
-    if has_key(l:decoded,'error')
-        return l:decoded.error
+" Request the workspace's name and register it in workspace.slimc
+function! s:requestWorkspaceInfo(env, workspace_token, mapping) abort
+    let l:response = slim#util#api(a:workspace_token, 'team.info', {})
+    if !get(l:response, 'ok', v:false)
+        return {'ok': 0, 'error': 'team.info: ' . slim#util#errorText(l:response)}
     endif
     if a:env ==# 'test'
-        return 1
+        return {'ok': 1}
     endif
 
-    let g:current_workspace = l:decoded.team.name
+    let l:name = l:response.team.name
+    let g:current_workspace = l:name
+    call mkdir(g:data_path . '/workspaces/' . l:name . '/channels', 'p')
 
-    let l:workspace_dir = g:data_path . '/workspaces/' .g:current_workspace 
-    " if !filereadable(l:workspace_dir)
-    call mkdir(l:workspace_dir.'/channels',"p")
-    " endif
-
-    let l:lines = ['', a:mapping.' [ '.l:decoded.team.name.' ] [='.a:workspace_token.'=]']
-
-    let l:file_path = g:data_path
-        \ . '/workspaces/'
-        \ . '/workspace.slimc'
-    call writefile(l:lines, l:file_path, 'a')
-    return l:decoded.team.name
+    let l:lines = ['', a:mapping . ' [ ' . l:name . ' ] [=' . a:workspace_token . '=]']
+    call writefile(l:lines, g:data_path . '/workspaces/workspace.slimc', 'a')
+    return {'ok': 1, 'name': l:name}
 endfunction
 
-" Request the workspaces members and parse them to local file
-" params:
-"    'env': string ['test' returns true or errors, '' writes to config files]
-"    'token': string [required when env = 'test']
-function! s:requestWorkspaceMembers(env, workspace_token, workspace_name)
-    let l:uri = "https://slack.com/api/users.list"
+" Request the workspace's members and write them to member.slimc
+function! s:requestWorkspaceMembers(env, workspace_token, workspace_name) abort
+    if a:env ==# 'test'
+        let l:response = slim#util#api(a:workspace_token, 'users.list', {'limit': 1})
+    else
+        let l:response = slim#util#apiPaged(a:workspace_token, 'users.list', {}, 'members')
+    endif
+    if !get(l:response, 'ok', v:false)
+        return {'ok': 0, 'error': 'users.list: ' . slim#util#errorText(l:response)}
+    endif
+    if a:env ==# 'test'
+        return {'ok': 1}
+    endif
 
-    let l:request = {
-        \ 'method': 'GET',
-        \ 'uri': l:uri,
-        \ 'params': {
-        \   "token": a:workspace_token
-        \   }
-        \ }
-    let l:curl = slim#util#getCurlCommand(l:request)
-    let l:response = system(l:curl)
-    " let l:response = slim#airplane#getUsers()
-    let l:decoded = json_decode(l:response)
     let l:lines = ['Users', '']
-    if empty(l:decoded)
-        return 0
-    endif
-    if has_key(l:decoded, 'needed')
-        return l:decoded.needed
-    endif
-    if has_key(l:decoded,'error')
-        return l:decoded.error
-    endif
-    if a:env ==# 'test'
-        return 1
-    endif
-
-    for l:member in l:decoded.members
-        let l:member_line = (has_key(l:member, 'real_name') ? l:member.real_name : l:member.name) .' [='. l:member.id .'=]'
-        call add(l:lines, l:member_line)
+    for l:member in l:response.members
+        let l:name = get(l:member, 'real_name', '')
+        if empty(l:name)
+            let l:name = l:member.name
+        endif
+        call add(l:lines, l:name . ' [=' . l:member.id . '=]')
     endfor
-    let l:file_path = g:data_path
-        \ . '/workspaces/'
-        \ . a:workspace_name
-        \ . '/member.slimc'
-    call writefile(l:lines, l:file_path)
+    call writefile(l:lines, g:data_path . '/workspaces/' . a:workspace_name . '/member.slimc')
+    return {'ok': 1}
 endfunction
 
-" params:
-"    'env': string ['test' returns true or errors, '' writes to config files]
-"    'token': string [required when env = 'test']
-function! s:requestConversations(env, workspace_token)
-    let l:uri = "https://slack.com/api/conversations.list"
-
-    let l:request = {
-        \ 'method': 'GET',
-        \ 'uri': l:uri,
-        \ 'params': {
-        \   "token": a:workspace_token,
-        \   "types": "public_channel,private_channel,mpim,im"
-        \   }
+" Request the conversations the user is a member of and write them to channel.slimc
+function! s:requestConversations(env, workspace_token) abort
+    let l:params = {
+        \ 'types': 'public_channel,private_channel,mpim,im',
+        \ 'exclude_archived': 'true',
         \ }
-    let l:curl = slim#util#getCurlCommand(l:request)
-    let l:response = system(l:curl)
-    " let l:response = slim#airplane#getConversations()
-    let l:decoded = json_decode(l:response)
-    if empty(l:decoded)
-        return 0
+    if a:env ==# 'test'
+        let l:response = slim#util#api(a:workspace_token, 'users.conversations', extend(l:params, {'limit': 1}))
+    else
+        let l:response = slim#util#apiPaged(a:workspace_token, 'users.conversations', l:params, 'channels')
     endif
-    if has_key(l:decoded, 'needed')
-        return l:decoded.needed
-    endif
-    if has_key(l:decoded,'error')
-        return l:decoded.error
+    if !get(l:response, 'ok', v:false)
+        return {'ok': 0, 'error': 'users.conversations: ' . slim#util#errorText(l:response)}
     endif
     if a:env ==# 'test'
-        return 1
+        return {'ok': 1}
     endif
     if !has_key(g:id_map.slack_workspace, a:workspace_token)
-        return 1
+        return {'ok': 0, 'error': 'workspace was not registered'}
     endif
 
-    let l:lines = {'channels': ['Channels',''], 'dms': ['Direct Messages', '']}
-    for l:convo in l:decoded.channels
-        if has_key(l:convo, 'is_channel')
-            " TODO: add other types of conversations:
-            " multi person ims
-            if eval(l:convo.is_channel) || eval(l:convo.is_group)
-                if l:convo.is_private
-                    let l:channel_line = '🔒 '
-                else
-                    let l:channel_line = '# '
-                endif
-                let l:channel_line = l:channel_line . l:convo.name .' [='. l:convo.id .'=]'
-                call add(l:lines.channels, l:channel_line)
+    let l:lines = {'channels': ['Channels', ''], 'dms': ['Direct Messages', '']}
+    for l:convo in l:response.channels
+        if get(l:convo, 'is_im', v:false)
+            if get(l:convo, 'is_user_deleted', v:false)
+                continue
             endif
-        endif
-        if has_key(l:convo, 'is_im') && l:convo.is_im && !l:convo.is_user_deleted
-            if !has_key(g:id_map.slack_member, l:convo.user)
-                echom "Dont have ".l:convo.user." - ".l:convo.id
-            else 
-                let l:channel_line = '@ ' . g:id_map.slack_member[l:convo.user] . ' [='. l:convo.id .'=]'
-                call add(l:lines.dms, l:channel_line)
-            endif
+            let l:name = get(g:id_map.slack_member, l:convo.user, l:convo.user)
+            call add(l:lines.dms, '@ ' . l:name . ' [=' . l:convo.id . '=]')
+        elseif get(l:convo, 'is_mpim', v:false)
+            " mpdm-alice--bob--carol-1 -> alice, bob, carol
+            let l:name = substitute(l:convo.name, '^mpdm-\|-\d\+$', '', 'g')
+            let l:name = substitute(l:name, '--', ', ', 'g')
+            call add(l:lines.dms, '@ ' . l:name . ' [=' . l:convo.id . '=]')
+        else
+            let l:prefix = get(l:convo, 'is_private', v:false) ? '🔒 ' : '# '
+            call add(l:lines.channels, l:prefix . l:convo.name . ' [=' . l:convo.id . '=]')
         endif
     endfor
-    let l:write_lines = l:lines.channels + ['',''] + l:lines.dms
+
+    let l:write_lines = l:lines.channels + ['', ''] + l:lines.dms
     let l:file_path = g:data_path
         \ . '/workspaces/'
         \ . get(g:id_map.slack_workspace, a:workspace_token)
         \ . '/channel.slimc'
     call writefile(l:write_lines, l:file_path)
+    return {'ok': 1}
 endfunction
 
 " Request all the required information from slack to create our configuration files
-" and save them to their paths
-" params:
-"    'env': string ['test' returns true or errors, '' writes to config files]
-"    'token': string [required when env = 'test']
-function! s:loadWorkspaceConfigs(env, workspace_token, mapping)
-    let l:workspace_response = s:requestWorkspaceInfo(a:env, a:workspace_token, a:mapping)
-    let l:user_response = s:requestWorkspaceMembers(a:env, a:workspace_token, l:workspace_response)
+" and save them to their paths. Returns 'Success' or an error description.
+function! s:loadWorkspaceConfigs(env, workspace_token, mapping) abort
+    let l:workspace = s:requestWorkspaceInfo(a:env, a:workspace_token, a:mapping)
+    if !l:workspace.ok
+        return l:workspace.error
+    endif
+
+    let l:members = s:requestWorkspaceMembers(a:env, a:workspace_token, get(l:workspace, 'name', ''))
+    if !l:members.ok
+        return l:members.error
+    endif
+
     if a:env !=# 'test'
-        " Conversations reference ids and since we got the users we can correctly map to usernames
-        " we dont need it when testing so dont call it 
+        " Conversations reference member ids, so load the members we just wrote
         call slim#util#loadIdMap()
     endif
-    let l:conversation_response = s:requestConversations(a:env, a:workspace_token)
-
-    if a:env ==# 'test' && l:user_response && l:conversation_response
-        return "Success"
+    let l:conversations = s:requestConversations(a:env, a:workspace_token)
+    if !l:conversations.ok
+        return l:conversations.error
     endif
+    return 'Success'
 endfunction

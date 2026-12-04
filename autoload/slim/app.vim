@@ -67,29 +67,24 @@ function! s:openWorkspaceList()
 endfunction
 
 function! slim#app#sendMessage(text, channel)
-    let l:uri = 'https://slack.com/api/chat.postMessage'
-
-    " let l:channel = ""
     if empty(a:channel)
-        let l:hi = expand('%:t')
         let l:channel_name = matchstr(expand('%:t'),'.*\ze\.')
-        let l:channel = g:id_map['slim_channel'][l:channel_name]
     else
-        let l:channel = g:id_map['slim_channel'][a:channel]
+        let l:channel_name = a:channel
+    endif
+    let l:channel = get(g:id_map.slim_channel, l:channel_name, '')
+    if empty(l:channel)
+        echohl ErrorMsg | echom 'slim: unknown channel ' . l:channel_name | echohl None
+        return
     endif
 
-    let l:request = {
-        \ 'method': 'POST',
-        \ 'uri': l:uri,
-        \ 'params': {
-        \   "token": get(g:id_map.slim_workspace,g:current_workspace),
-        \   'text': a:text,
-        \   'channel': l:channel
-        \   }
-        \ }
-    let l:curl = slim#util#getCurlCommand(l:request)
-    let l:response = system(l:curl)
-    let l:decoded = json_decode(l:response)
+    let l:response = slim#util#api(slim#util#currentToken(), 'chat.postMessage', {
+        \ 'channel': l:channel,
+        \ 'text': a:text,
+        \ })
+    if !get(l:response, 'ok', v:false)
+        echohl ErrorMsg | echom 'slim: message not sent: ' . slim#util#errorText(l:response) | echohl None
+    endif
 endfunction
 
 function! slim#app#changeChannel(channel)
@@ -101,9 +96,9 @@ function! slim#app#changeChannel(channel)
     tabclose
     call slim#StartSlack()
     exe "normal! \<c-w>kjk"
-    exe "normal! G"
     " exe normal! \<c-w>h"
     " exe normal! /".@z."\<cr>"
+    call slim#app#requestChannelHistory(g:current_workspace_channel)
 endfunction
 
 function! slim#app#changeWorkspace(workspace)
@@ -128,32 +123,54 @@ function! s:loadWorkspaceMappings()
     endfor
 endfunction
 
+" Name to show for a message: the member's name, or the bot/app that sent it
+function! s:authorName(message)
+    if has_key(a:message, 'user')
+        return get(g:id_map.slack_member, a:message.user, a:message.user)
+    endif
+    let l:bot_name = get(get(a:message, 'bot_profile', {}), 'name', '')
+    if empty(l:bot_name)
+        let l:bot_name = get(a:message, 'username', '')
+    endif
+    if empty(l:bot_name) && has_key(a:message, 'bot_id')
+        let l:bot_name = s:botName(a:message.bot_id)
+    endif
+    return empty(l:bot_name) ? 'Bot' : l:bot_name
+endfunction
+
+" Look up a bot's name once per session; '' when Slack can't tell us
+let s:bot_names = {}
+function! s:botName(bot_id)
+    if !has_key(s:bot_names, a:bot_id)
+        let l:response = slim#util#api(slim#util#currentToken(), 'bots.info', {'bot': a:bot_id})
+        let s:bot_names[a:bot_id] = get(get(l:response, 'bot', {}), 'name', '')
+    endif
+    return s:bot_names[a:bot_id]
+endfunction
+
 function! slim#app#requestChannelHistory(channel_name)
-    echom "REQUESTING HISTORY"
-    let l:url = 'https://slack.com/api/conversations.history'
+    let l:channel = get(g:id_map.slim_channel, a:channel_name, '')
+    if empty(l:channel)
+        echohl ErrorMsg | echom 'slim: unknown channel ' . a:channel_name | echohl None
+        return
+    endif
 
-    let l:request = {
-        \ 'method': 'GET',
-        \ 'uri': l:url,
-        \ 'params': {
-        \   "token": get(g:id_map.slim_workspace,g:current_workspace),
-        \   "channel": get(g:id_map.slim_channel,a:channel_name)
-        \   }
-        \ }
-    let l:curl = slim#util#getCurlCommand(l:request)
-    let l:response = system(l:curl)
-    let l:decoded = json_decode(l:response)
+    let l:response = slim#util#api(slim#util#currentToken(), 'conversations.history', {
+        \ 'channel': l:channel,
+        \ 'limit': 100,
+        \ })
+    if !get(l:response, 'ok', v:false)
+        echohl ErrorMsg | echom 'slim: could not load ' . a:channel_name . ': ' . slim#util#errorText(l:response) | echohl None
+        return
+    endif
+
     let l:lines = []
-    let l:messages = reverse(l:decoded['messages'])
-    for l:message in l:messages
-        let l:user_name = get(g:id_map.slack_member, l:message.user, 'Member')
-        let l:user_id = l:message.user
-        let l:text = map(split(l:message.text, '\n'), '"  ".v:val')
+    for l:message in reverse(get(l:response, 'messages', []))
+        let l:author_id = get(l:message, 'user', get(l:message, 'bot_id', ''))
+        let l:text = map(split(get(l:message, 'text', ''), '\n'), '"  ".v:val')
+        let l:time = strftime("%I:%M %p", str2nr(l:message.ts))
 
-        " let l:text = ' ' .substitute(l:message.text, '\^@', '\n', 'g')
-        let l:time = strftime("%I:%M %p", l:message.ts)
-
-        call add(l:lines, l:user_name . ' ' . l:time . ' [='.l:user_id.'=]')
+        call add(l:lines, s:authorName(l:message) . ' ' . l:time . ' [='.l:author_id.'=]')
         call add(l:lines, '-------')
         call extend(l:lines, l:text)
         call add(l:lines, '')
@@ -164,4 +181,5 @@ function! slim#app#requestChannelHistory(channel_name)
         \ . '/channels/'
         \ . a:channel_name.'.slimv'
     call writefile(l:lines, l:file_path)
+    exe "normal! G"
 endfunction

@@ -1,31 +1,113 @@
 
-" Take in the request dictionary and return the corresponding curl command string
-function! slim#util#getCurlCommand(request)
-    let l:curl_fmt = "curl%s%s%s '%s'"
-    let l:flags = ' -s'
-    let l:method = printf(' -X %s', a:request.method)
-    let l:url = fnameescape(a:request.uri)
-    let l:data = ''
-    if a:request.method ==? 'GET'
-        let l:url = l:url . "?"
-        for [l:param_key, l:param_value] in items(a:request.params)
-            let l:url = l:url
-                \ . fnameescape(l:param_key)
-                \ . '='
-                \ . fnameescape(l:param_value)
-                \ . '&'
-        endfor
-    else
-        for [l:param_key, l:param_value] in items(a:request.params)
-            let l:data = l:data 
-                \ . " -d "
-                \ . printf('%s=%s', substitute(shellescape(l:param_key), '\\\n', "\n", 'g'), substitute(shellescape(l:param_value), '\\\n', "\n", 'g'))
-                \ . ""
-        endfor
-    endif 
-    let l:curl_request = printf(l:curl_fmt, l:flags, l:method, l:data, l:url)
+let s:max_retries = 3
 
-    return l:curl_request
+" Quote a value for a curl config file (see `man curl`, -K/--config)
+function! s:curlQuote(value) abort
+    let l:v = escape('' . a:value, '\"')
+    let l:v = substitute(l:v, "\r", '\\r', 'g')
+    let l:v = substitute(l:v, "\n", '\\n', 'g')
+    let l:v = substitute(l:v, "\t", '\\t', 'g')
+    return '"' . l:v . '"'
+endfunction
+
+" Call a Slack Web API method and return the decoded response.
+"   token:  the user token (xoxp-...)
+"   method: the API method name, e.g. 'conversations.history'
+"   params: dictionary of arguments
+" Never throws: on any failure it returns {'ok': v:false, 'error': '...'}.
+" The token is sent as an Authorization header through curl's stdin, so it
+" never shows up in the process list, and every param is url-encoded.
+function! slim#util#api(token, method, params) abort
+    if empty(a:token)
+        return {'ok': v:false, 'error': 'no_token'}
+    endif
+
+    let l:header_file = tempname()
+    let l:config = [
+        \ 'silent',
+        \ 'show-error',
+        \ 'request = "POST"',
+        \ 'header = ' . s:curlQuote('Authorization: Bearer ' . a:token),
+        \ 'dump-header = ' . s:curlQuote(l:header_file),
+        \ 'write-out = "\n%{http_code}"',
+        \ ]
+    for [l:key, l:value] in items(a:params)
+        call add(l:config, 'data-urlencode = ' . s:curlQuote(l:key . '=' . l:value))
+    endfor
+    call add(l:config, 'url = ' . s:curlQuote('https://slack.com/api/' . a:method))
+
+    try
+        let l:attempt = 0
+        while 1
+            let l:output = system('curl -K -', join(l:config, "\n") . "\n")
+            if v:shell_error
+                return {'ok': v:false, 'error': 'curl_failed: ' . trim(l:output)}
+            endif
+
+            let l:status = matchstr(l:output, '\d\+\s*$')
+            let l:body = substitute(l:output, '\n\d\+\s*$', '', '')
+
+            if l:status ==# '429' && l:attempt < s:max_retries
+                let l:attempt += 1
+                let l:headers = filereadable(l:header_file) ? readfile(l:header_file) : []
+                let l:retry_line = matchstr(join(l:headers, "\n"), '\c\nretry-after:\s*\zs\d\+')
+                let l:wait = empty(l:retry_line) ? 5 : str2nr(l:retry_line)
+                echom 'slim: rate limited by Slack on ' . a:method . ', retrying in ' . l:wait . 's'
+                execute 'sleep ' . l:wait
+                continue
+            endif
+
+            try
+                let l:decoded = json_decode(l:body)
+            catch
+                return {'ok': v:false, 'error': 'bad_response (HTTP ' . l:status . ')'}
+            endtry
+            if type(l:decoded) != v:t_dict
+                return {'ok': v:false, 'error': 'bad_response (HTTP ' . l:status . ')'}
+            endif
+            if !get(l:decoded, 'ok', v:false) && !has_key(l:decoded, 'error')
+                let l:decoded.error = 'unknown_error (HTTP ' . l:status . ')'
+            endif
+            return l:decoded
+        endwhile
+    finally
+        call delete(l:header_file)
+    endtry
+endfunction
+
+" Call a paginated Slack method and collect every page.
+"   key: the list field in each response, e.g. 'members' or 'channels'
+" Returns {'ok': v:true, key: [all items]} or the first failed response.
+function! slim#util#apiPaged(token, method, params, key) abort
+    let l:params = extend({'limit': 200}, a:params)
+    let l:items = []
+    while 1
+        let l:response = slim#util#api(a:token, a:method, l:params)
+        if !get(l:response, 'ok', v:false)
+            return l:response
+        endif
+        call extend(l:items, get(l:response, a:key, []))
+        let l:cursor = get(get(l:response, 'response_metadata', {}), 'next_cursor', '')
+        if empty(l:cursor)
+            break
+        endif
+        let l:params.cursor = l:cursor
+    endwhile
+    return {'ok': v:true, a:key: l:items}
+endfunction
+
+" Describe a failed response for the user: the missing scope if Slack says
+" which one, otherwise the error code.
+function! slim#util#errorText(response) abort
+    if has_key(a:response, 'needed')
+        return 'missing_scope (needs ' . a:response.needed . ')'
+    endif
+    return get(a:response, 'error', 'unknown_error')
+endfunction
+
+" The token for the workspace that is currently open
+function! slim#util#currentToken() abort
+    return get(g:id_map.slim_workspace, g:current_workspace, '')
 endfunction
 
 " Read in the app config file and write all keys found in 

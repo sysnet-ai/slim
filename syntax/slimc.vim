@@ -10,7 +10,9 @@ setlocal concealcursor=nc
 setlocal conceallevel=3
 
 execute 'syntax match ModeMsg /^.*\[\s'.(exists("g:current_workspace") ? g:current_workspace : '' ).'\s\]/'
-execute 'syntax match ModeMsg /\s'.(exists("g:current_workspace_channel") ? g:current_workspace_channel : '' ).'/'
+if exists('g:current_workspace_channel') && !empty(g:current_workspace_channel)
+    execute 'syntax match ModeMsg /^.*\ze \[='.g:current_workspace_channel.'=\]/'
+endif
 
 " Please make sure you have conceal available
 " otherwise recompile vim with conceal enabled

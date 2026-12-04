@@ -1,2 +1,2 @@
 setlocal noswapfile
-setlocal statusline=Write\ Buffer
+setlocal statusline=%{slim#app#channelTitle()}
